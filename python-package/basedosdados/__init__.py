@@ -6,7 +6,12 @@ from basedosdados._version import __version__
 from basedosdados.backend import Backend
 from basedosdados.constants import config, constants
 from basedosdados.core.base import Base
-from basedosdados.download.download import download, read_sql, read_table
+from basedosdados.download.download import (
+    download,
+    read_sql,
+    read_table,
+    read_table_with_labels,
+)
 from basedosdados.download.metadata import (
     get_columns,
     get_datasets,
@@ -27,6 +32,7 @@ __all__ = [
     "download",
     "read_sql",
     "read_table",
+    "read_table_with_labels",
     "get_columns",
     "get_datasets",
     "get_tables",
