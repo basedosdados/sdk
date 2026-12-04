@@ -34,6 +34,20 @@ df = bd.read_table('br_ibge_pib', 'municipio', billing_project_id="<YOUR-PROJECT
 
 > On first use, you will be prompted to authenticate your Google Cloud project. [See how to create a project here.](https://basedosdados.org/docs/access_data_bq#bigquery)
 
+### Access a table with labels
+
+Some columns store codes whose meaning is in the dataset dictionary
+(`dicionario` table). `read_table_with_labels` replaces these codes with
+their labels:
+
+```python
+import basedosdados as bd
+
+df = bd.read_table_with_labels(
+    'br_me_rais', 'microdados_vinculos', limit=100, billing_project_id="<YOUR-PROJECT>"
+)
+```
+
 ### Run a SQL query
 
 ```python
