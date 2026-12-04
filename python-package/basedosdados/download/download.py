@@ -12,6 +12,7 @@ from typing import Optional, TypedDict, Union
 
 import pandas as pd
 from google.cloud import bigquery, bigquery_storage_v1, storage
+from loguru import logger
 from google.cloud.bigquery import client as bigquery_client
 from google.cloud.storage import client as storage_client
 from pandas_gbq import read_gbq
@@ -183,6 +184,146 @@ def read_table(
         reauth=reauth,
         use_bqstorage_api=use_bqstorage_api,
     )
+
+
+def read_table_with_labels(
+    dataset_id: str,
+    table_id: str,
+    billing_project_id: Optional[str] = None,
+    query_project_id: str = "basedosdados",
+    limit: Optional[int] = None,
+    from_file: bool = False,
+    reauth: bool = False,
+    use_bqstorage_api: bool = False,
+    dictionary_table_id: str = "dicionario",
+) -> pd.DataFrame:
+    """
+    Load data from BigQuery using `dataset_id` and `table_id`, replacing the
+    coded values of the columns covered by the dataset dictionary with their
+    labels.
+
+    The dictionary is read from `query_project_id.dataset_id.dicionario`
+    (rows where `id_tabela` equals `table_id`). Columns that are not in the
+    dictionary, and values that have no entry in it, are kept as they are.
+    If the dataset has no dictionary table, the table is returned unchanged.
+
+    Keys that map to more than one label (for example, when the label of a
+    key changes over time, as described in `cobertura_temporal`) are not
+    replaced, and a warning is logged.
+
+    Args:
+        dataset_id: Dataset id available in basedosdados. It should always come
+            with `table_id`.
+        table_id: Table id available in `basedosdados.dataset_id`. It should
+            always come with `dataset_id`.
+        billing_project_id: Project that will be billed. Find your Project ID
+            [here](https://console.cloud.google.com/projectselector2/home/dashboard).
+        query_project_id: Which project the table lives. You can change this if
+            you want to query different projects.
+        limit: Number of rows to read from table.
+        from_file: Uses the credentials from file, located in
+            `~/.basedosdados/credentials/`.
+        reauth: Re-authorize Google Cloud Project in case you need to change
+            user or reset configurations.
+        use_bqstorage_api: Use the BigQuery Storage API to download query
+            results quickly, but at an increased cost. [More info](https://cloud.google.com/bigquery/docs/reference/storage/).
+        dictionary_table_id: Name of the dictionary table in the dataset.
+
+    Returns:
+        Query result as a pandas DataFrame, with labels instead of codes.
+    """
+    table = read_table(
+        dataset_id=dataset_id,
+        table_id=table_id,
+        billing_project_id=billing_project_id,
+        query_project_id=query_project_id,
+        limit=limit,
+        from_file=from_file,
+        reauth=reauth,
+        use_bqstorage_api=use_bqstorage_api,
+    )
+
+    dictionary_query = f"""
+    SELECT nome_coluna, chave, valor
+    FROM `{query_project_id}.{dataset_id}.{dictionary_table_id}`
+    WHERE id_tabela = '{table_id}'"""
+
+    try:
+        dictionary = read_sql(
+            dictionary_query,
+            billing_project_id=billing_project_id,
+            from_file=from_file,
+            reauth=reauth,
+            use_bqstorage_api=use_bqstorage_api,
+        )
+    except GenericGBQException as e:
+        if "Not found" in str(e) or "Reason: 404" in str(e):
+            logger.warning(
+                f"Dataset `{dataset_id}` has no `{dictionary_table_id}` "
+                "table. Returning the table without labels."
+            )
+            return table
+        raise e
+
+    return _apply_dictionary(table, dictionary)
+
+
+def _dictionary_keys(series: pd.Series) -> pd.Series:
+    """Convert a column to strings that can be compared with `chave`."""
+
+    if pd.api.types.is_float_dtype(series):
+        not_null = series.dropna()
+        if (not_null == not_null.round()).all():
+            series = series.astype("Int64")
+
+    return series.astype("string")
+
+
+def _apply_dictionary(
+    table: pd.DataFrame,
+    dictionary: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    Replace the codes of `table` with the labels from `dictionary`.
+
+    Args:
+        table: Data to be labeled.
+        dictionary: Dictionary with the columns `nome_coluna`, `chave` and
+            `valor`.
+
+    Returns:
+        A copy of `table` with labels instead of codes.
+    """
+    table = table.copy()
+
+    entries = dictionary.dropna(subset=["nome_coluna", "chave"])
+    entries = entries.astype({"nome_coluna": str, "chave": str})
+    entries = entries.drop_duplicates(subset=["nome_coluna", "chave", "valor"])
+
+    for column, column_entries in entries.groupby("nome_coluna"):
+        if column not in table.columns:
+            continue
+
+        labels_per_key = column_entries.groupby("chave")["valor"].nunique()
+        ambiguous_keys = labels_per_key[labels_per_key > 1].index
+
+        if len(ambiguous_keys) > 0:
+            logger.warning(
+                f"Column `{column}` has keys with more than one label in the "
+                f"dictionary, which were not replaced: "
+                f"{', '.join(sorted(ambiguous_keys))}"
+            )
+
+        mapping = column_entries[
+            ~column_entries["chave"].isin(ambiguous_keys)
+        ].set_index("chave")["valor"]
+
+        labels = _dictionary_keys(table[column]).map(mapping)
+        table[column] = labels.astype(object).where(
+            labels.notna(), table[column]
+        )
+
+    return table
 
 
 def download(
