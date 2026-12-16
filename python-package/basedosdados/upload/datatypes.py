@@ -3,6 +3,8 @@ Class for define external and partiton configs for each datatype
 """
 
 import csv
+from pathlib import Path
+from typing import Union
 
 import pandas as pd
 from google.cloud import bigquery
@@ -15,6 +17,48 @@ try:
     _avro_dependencies = True
 except ImportError:
     _avro_dependencies = False
+
+try:
+    import pyarrow.parquet as pq
+
+    _parquet_metadata = True
+except ImportError:
+    _parquet_metadata = False
+
+
+def parse_csv_header(first_line: bytes, csv_delimiter: str = ",") -> list[str]:
+    """
+    Parse the header of a CSV file from the raw bytes of its first line.
+
+    A UTF-8 byte order mark is dropped, and bytes that are not valid UTF-8 are
+    replaced, so a file in another encoding still yields its (ASCII) column
+    names.
+    """
+    line = first_line.decode("utf-8-sig", errors="replace").rstrip("\r\n")
+    return next(csv.reader([line], delimiter=csv_delimiter), [])
+
+
+def read_columns(
+    path: Union[str, Path],
+    source_format: str = "csv",
+    csv_delimiter: str = ",",
+) -> list[str]:
+    """
+    Read the column names of a data file without loading its rows.
+
+    For CSV only the first line is read. For parquet only the file metadata is
+    read, when pyarrow is available.
+    """
+    if source_format == "csv":
+        with open(path, "rb") as file:
+            return parse_csv_header(file.readline(), csv_delimiter)
+
+    if source_format == "parquet" and _parquet_metadata:
+        return list(pq.read_schema(str(path)).names)
+
+    return Datatype(source_format=source_format).header(
+        data_sample_path=path, csv_delimiter=csv_delimiter
+    )
 
 
 class Datatype:

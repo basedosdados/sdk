@@ -8,6 +8,7 @@ import traceback
 from pathlib import Path
 from typing import Optional, Union
 
+import google.api_core.exceptions
 from loguru import logger
 from tqdm import tqdm
 
@@ -97,6 +98,59 @@ class Storage(Base):
 
         return blob_name
 
+    def _validate_staging_columns(
+        self,
+        paths: list[Path],
+        partitions: Optional[Union[str, dict[str, str]]] = None,
+        csv_delimiter: str = ",",
+    ) -> None:
+        """
+        Check that files can be added to the staging table without breaking
+        it. See `Table._validate_columns`.
+        """
+        # Imported here because table.py imports this module.
+        from basedosdados.upload.table import Table
+
+        files_by_format: dict[str, list[Path]] = {}
+        for filepath in paths:
+            source_format = filepath.suffix.lstrip(".").lower()
+            if source_format in ("csv", "parquet", "avro"):
+                files_by_format.setdefault(source_format, []).append(filepath)
+
+        if not files_by_format:
+            return
+
+        partition_columns = []
+        if partitions is not None:
+            partition_columns = [
+                part.split("=")[0]
+                for part in self._resolve_partitions(partitions).split("/")
+                if "=" in part
+            ]
+
+        table = Table(
+            self.dataset_id,
+            self.table_id,
+            config_path=self.config_path,
+            bucket_name=self.bucket_name,
+            billing_project_id=self.billing_project_id,
+        )
+
+        for source_format, files in files_by_format.items():
+            try:
+                table._validate_columns(
+                    files,
+                    source_format=source_format,
+                    csv_delimiter=csv_delimiter,
+                    partition_columns=partition_columns,
+                )
+            except google.api_core.exceptions.Forbidden:
+                logger.warning(
+                    "No permission to read the staging table {table} in "
+                    "BigQuery: the files were not compared with its columns.",
+                    table=f"{self.dataset_id}.{self.table_id}",
+                )
+
     def init(self, replace: bool = False, very_sure: bool = False) -> None:
         """
         Initialize bucket and folders.
@@ -140,6 +194,8 @@ class Storage(Base):
         partitions: Optional[Union[str, dict[str, str]]] = None,
         if_exists: str = "raise",
         chunk_size: Optional[int] = None,
+        csv_delimiter: str = ",",
+        validate_columns: bool = True,
         **upload_args,
     ) -> None:
         """
@@ -155,7 +211,11 @@ class Storage(Base):
           `<table_id>/<key>=<value>/<key2>=<value2>/<partition>.csv`
 
         *Remember all files must follow a single schema.* Otherwise, things
-        might fail in the future.
+        might fail in the future. When uploading to `staging` (or `all`), the
+        files are checked before anything is uploaded: they must all have the
+        same header and, if the staging table exists in BigQuery, the same
+        columns as the table. CSV headers must also be in the same order, since
+        BigQuery reads CSV columns by position.
 
         Modes:
 
@@ -178,6 +238,10 @@ class Storage(Base):
                 * `replace`: Replace table
                 * `pass`: Do nothing
             chunk_size: The size of a chunk of data when iterating (in bytes).
+            csv_delimiter: The separator for fields in a CSV file, used to read
+                its header. Defaults to ','.
+            validate_columns: Check the files' columns before uploading to
+                `staging`. Defaults to True.
             upload_args: Extra arguments accepted by
                 [`google.cloud.storage.blob.Blob.upload_from_file`](https://googleapis.dev/python/storage/latest/blobs.html?highlight=upload_from_filename#google.cloud.storage.blob.Blob.upload_from_filename)
         """
@@ -215,6 +279,12 @@ class Storage(Base):
             if mode == "all"
             else [mode]
         )
+
+        if validate_columns and "staging" in _mode:
+            self._validate_staging_columns(
+                paths, partitions=partitions, csv_delimiter=csv_delimiter
+            )
+
         for m in _mode:
             for filepath, part in tqdm(
                 list(zip(paths, parts)), desc="Uploading files"

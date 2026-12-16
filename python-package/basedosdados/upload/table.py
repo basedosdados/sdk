@@ -8,18 +8,23 @@ import textwrap
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Iterable, Optional, Union
 
 import google.api_core.exceptions
 from google.cloud import bigquery
 from google.cloud.bigquery import SchemaField
 from loguru import logger
+from tqdm import tqdm
 
 from basedosdados.core.base import Base
 from basedosdados.exceptions import BaseDosDadosException
 from basedosdados.upload.connection import Connection
 from basedosdados.upload.dataset import Dataset
-from basedosdados.upload.datatypes import Datatype
+from basedosdados.upload.datatypes import (
+    Datatype,
+    parse_csv_header,
+    read_columns,
+)
 from basedosdados.upload.storage import Storage
 
 
@@ -351,59 +356,274 @@ class Table(Base):
 
         return bq_columns
 
-    def _validate_columns_against_staging(
+    @staticmethod
+    def _list_data_files(
+        path: Union[str, Path], source_format: str = "csv"
+    ) -> list[Path]:
+        """
+        List the data files of `path`: the file itself, or every file of the
+        given format under the folder, in a stable order.
+        """
+        path = Path(path)
+
+        if not path.is_dir():
+            return [path]
+
+        files = sorted(
+            f
+            for f in path.glob("**/*")
+            if f.is_file() and f.suffix == f".{source_format}"
+        )
+
+        if not files:
+            raise BaseDosDadosException(
+                f"No .{source_format} files were found in {path}."
+            )
+
+        return files
+
+    @staticmethod
+    def _columns_key(columns: list[str], match_by_name: bool) -> tuple:
+        """
+        Key under which two headers count as the same.
+
+        CSV files are read by position, so the order matters. Parquet and avro
+        files are read by column name, so only the names do.
+        """
+        return tuple(sorted(columns)) if match_by_name else tuple(columns)
+
+    @staticmethod
+    def _describe_header_groups(
+        groups: dict[tuple, tuple[list[str], list[Any]]], max_files: int = 3
+    ) -> str:
+        """
+        Describe each distinct header and a few of the files that have it.
+        """
+        lines = []
+        for columns, files in groups.values():
+            examples = ", ".join(str(f) for f in files[:max_files])
+            if len(files) > max_files:
+                examples += f" and {len(files) - max_files} more"
+            lines.append(
+                f"  - {len(files)} file(s) with {len(columns)} columns: "
+                f"{columns}\n    e.g. {examples}"
+            )
+        return "\n".join(lines)
+
+    def _validate_columns(
         self,
-        data_sample_path: Union[str, Path],
+        files: list[Path],
         source_format: str = "csv",
         csv_delimiter: str = ",",
+        partition_columns: Iterable[str] = (),
     ) -> None:
         """
-        Ensure an incoming data file matches the existing staging table.
+        Ensure data files can be added to the table without breaking it.
 
-        When adding data to a table that already exists (e.g. uploading a new
-        partition), the file must have the exact same columns, in the same
-        number and order, as the current staging table. Otherwise the external
-        table reads inconsistent files and breaks.
+        The staging table is an external table that reads every file under the
+        table's prefix with a single schema. A CSV file is read by position, so
+        a file with its columns in another order, with other names or with
+        another number of columns puts values in the wrong columns without any
+        error.
+
+        Every file must have the same header as the others, even when the table
+        does not exist yet, so the schema does not depend on which file is read
+        first. When the staging table exists, that header must also match the
+        table's columns.
 
         Args:
-            data_sample_path: Path to the file (or partitioned folder) to be
-                uploaded.
-            source_format: The format of the data source. Only 'csv', 'avro',
-                and 'parquet' are supported. Defaults to 'csv'.
-            csv_delimiter: The separator for fields in a CSV file. Defaults to
-                ','.
+            files: The data files to be uploaded.
+            source_format: The format of the files. CSV headers must match in
+                names and order; parquet and avro files only in names, since
+                BigQuery reads them by column name.
+            csv_delimiter: The separator for fields in a CSV file.
+            partition_columns: Hive partition columns the files will be
+                uploaded under, besides those in the files' own paths. They are
+                not part of the files' headers.
 
         Raises:
-            BaseDosDadosException: If the number or the order of the columns
-                does not match the existing staging table.
+            BaseDosDadosException: If the files disagree among themselves or
+                with the existing staging table.
         """
-        columns_from_new_data = [
+        match_by_name = source_format != "csv"
+        rule = (
+            "the same column names"
+            if match_by_name
+            else "the same columns, in the same number and order"
+        )
+
+        groups: dict[tuple, tuple[list[str], list[Path]]] = {}
+        for file in files:
+            columns = read_columns(
+                file, source_format=source_format, csv_delimiter=csv_delimiter
+            )
+            key = self._columns_key(columns, match_by_name)
+            groups.setdefault(key, (columns, []))[1].append(file)
+
+        if len(groups) > 1:
+            raise BaseDosDadosException(
+                "The files you are trying to upload to "
+                f"`{self.dataset_id}.{self.table_id}` do not all have the same "
+                f"header. Every {source_format} file of a table must have "
+                f"{rule}, otherwise BigQuery reads the values into the wrong "
+                "columns without raising any error. Nothing was uploaded.\n"
+                f"Headers found:\n{self._describe_header_groups(groups)}"
+            )
+
+        if not groups or not self.table_exists(mode="staging"):
+            return
+
+        ((new_columns, _),) = groups.values()
+
+        partition_columns = set(partition_columns) | {
+            part.split("=")[0]
+            for file in files
+            for part in file.parts
+            if "=" in part
+        }
+        staging_columns = [
             col.get("name")
-            for col in self._get_columns_from_data(
-                data_sample_path=data_sample_path,
-                source_format=source_format,
-                csv_delimiter=csv_delimiter,
-                mode="staging",
-            ).get("columns", [])
+            for col in self._get_columns_from_bq(mode="staging").get(
+                "columns", []
+            )
+            if col.get("name") not in partition_columns
         ]
 
-        columns_from_bq = [
+        if self._columns_key(new_columns, match_by_name) != self._columns_key(
+            staging_columns, match_by_name
+        ):
+            raise BaseDosDadosException(
+                "The columns of the files you are trying to upload do not "
+                f"match the existing table `{self.dataset_id}.{self.table_id}` "
+                "in staging. Nothing was uploaded.\n"
+                f"Existing columns ({len(staging_columns)}): {staging_columns}\n"
+                f"New file columns ({len(new_columns)}): {new_columns}\n"
+                f"The files must have {rule} as the table.\n"
+                "If you are adding or replacing a partition, fix the file. If "
+                "you mean to change the schema of the whole table, delete both "
+                "the table and its files in Storage, then upload every file "
+                "again with the new schema:\n"
+                f"    Table('{self.dataset_id}', '{self.table_id}').delete(mode='staging')\n"
+                f"    Storage('{self.dataset_id}', '{self.table_id}').delete_table(mode='staging')\n"
+                "Deleting only the table keeps the old files in Storage, and "
+                "the new table would read both schemas mixed together."
+            )
+
+    @staticmethod
+    def _read_blob_first_line(blob, chunk_size: int = 64 * 1024) -> bytes:
+        """
+        Read the first line of a blob, downloading only as much as needed.
+        """
+        data = b""
+        start = 0
+        while True:
+            end = start + chunk_size - 1
+            data += blob.download_as_bytes(start=start, end=end)
+            if b"\n" in data or blob.size is None or end + 1 >= blob.size:
+                break
+            start = end + 1
+
+        return data.split(b"\n", 1)[0]
+
+    def check_staging_headers(
+        self, raise_on_mismatch: bool = False
+    ) -> list[dict[str, Any]]:
+        """
+        Audit the header of every file the staging table reads from Storage.
+
+        A CSV staging table reads its files by position, so a file whose
+        header differs from the table puts values in the wrong columns without
+        any error. Validating new uploads does not catch files that are already
+        in the bucket. This reads the first line of each file under the table's
+        prefix, downloading only that line, and compares it with the columns of
+        the staging table.
+
+        Only CSV tables are checked: BigQuery reads parquet and avro files by
+        column name.
+
+        Args:
+            raise_on_mismatch: Raise instead of only returning the divergent
+                files.
+
+        Returns:
+            One dict per divergent file, with its `blob` name and the `columns`
+            in its header. Empty when every file matches the table.
+
+        Raises:
+            BaseDosDadosException: If the staging table does not exist, or if
+                `raise_on_mismatch` is set and some file diverges.
+        """
+        if not self.table_exists(mode="staging"):
+            raise BaseDosDadosException(
+                f"Table {self.dataset_id}.{self.table_id} does not exist in "
+                "staging, please create first!"
+            )
+
+        external_config = self._get_table_obj(
+            mode="staging"
+        ).external_data_configuration
+
+        if external_config is None or external_config.source_format != "CSV":
+            logger.info(
+                "Table {table} in staging is not read from CSV files: "
+                "BigQuery matches its columns by name, nothing to check.",
+                table=f"{self.dataset_id}.{self.table_id}",
+            )
+            return []
+
+        csv_delimiter = external_config.options.field_delimiter or ","
+        expected = [
             col.get("name")
             for col in self._get_columns_from_bq(mode="staging").get(
                 "columns", []
             )
         ]
 
-        if columns_from_new_data != columns_from_bq:
-            raise BaseDosDadosException(
-                "The columns of the file you are trying to upload do not match "
-                f"the existing table `{self.dataset_id}.{self.table_id}` in staging.\n"
-                f"Existing columns ({len(columns_from_bq)}): {columns_from_bq}\n"
-                f"New file columns ({len(columns_from_new_data)}): {columns_from_new_data}\n"
-                "The number of columns and their order must be identical to "
-                "avoid breaking the table. If you intend to change the schema, "
-                "delete the table first with `Table.delete()` and recreate it."
+        blobs = []
+        for uri in external_config.source_uris:
+            bucket_name, _, prefix = uri.removeprefix("gs://").partition("/")
+            blobs += [
+                blob
+                for blob in self.client["storage_staging"]
+                .bucket(bucket_name, user_project=self.billing_project_id)
+                .list_blobs(prefix=prefix.rstrip("*"))
+                if not blob.name.endswith("/") and blob.size
+            ]
+
+        groups: dict[tuple, tuple[list[str], list[str]]] = {}
+        mismatches = []
+        for blob in tqdm(blobs, desc="Checking headers"):
+            columns = parse_csv_header(
+                self._read_blob_first_line(blob), csv_delimiter
             )
+            if columns != expected:
+                mismatches.append({"blob": blob.name, "columns": columns})
+                groups.setdefault(tuple(columns), (columns, []))[1].append(
+                    blob.name
+                )
+
+        if not mismatches:
+            logger.success(
+                "All {count} files of {table} in staging match its columns.",
+                count=len(blobs),
+                table=f"{self.dataset_id}.{self.table_id}",
+            )
+            return []
+
+        message = (
+            f"{len(mismatches)} of {len(blobs)} files of "
+            f"`{self.dataset_id}.{self.table_id}` in staging have a header "
+            "that differs from the table, so their values are read into the "
+            "wrong columns.\n"
+            f"Table columns ({len(expected)}): {expected}\n"
+            f"Divergent headers:\n{self._describe_header_groups(groups)}"
+        )
+
+        if raise_on_mismatch:
+            raise BaseDosDadosException(message)
+
+        logger.warning(message)
+        return mismatches
 
     def _make_publish_sql(self) -> str:
         """
@@ -665,18 +885,16 @@ class Table(Base):
                 Path,
             ),
         ):
-            # Security check: the incoming file must keep the same columns
-            # (number and order) as the current staging table. This holds even
-            # when updating a single partition (e.g. year=2010): the external
-            # table reads every file under the prefix with one schema, so a
-            # mismatched file breaks it. The upload runs before the table is
-            # (re)created, regardless of if_table_exists, so validate first.
-            if self.table_exists(mode="staging"):
-                self._validate_columns_against_staging(
-                    data_sample_path=path,
-                    source_format=source_format,
-                    csv_delimiter=csv_delimiter,
-                )
+            # Every file must share one header, and match the staging table if
+            # it exists. This holds even when updating a single partition (e.g.
+            # year=2010): the external table reads every file under the prefix
+            # with one schema. The upload runs before the table is (re)created,
+            # regardless of if_table_exists, so validate first.
+            self._validate_columns(
+                self._list_data_files(path, source_format=source_format),
+                source_format=source_format,
+                csv_delimiter=csv_delimiter,
+            )
 
             Storage(
                 dataset_id=self.dataset_id,
@@ -688,6 +906,8 @@ class Table(Base):
                 mode=self.mode,
                 if_exists=if_storage_data_exists,
                 chunk_size=chunk_size,
+                csv_delimiter=csv_delimiter,
+                validate_columns=False,
             )
 
         # Create Dataset if it doesn't exist
@@ -921,13 +1141,16 @@ class Table(Base):
         partitions: Optional[Union[str, dict[str, str]]] = None,
         if_exists: str = "replace",
         chunk_size: Optional[int] = None,
+        csv_delimiter: str = ",",
         **upload_args,
     ) -> None:
         """
         Appends new data to existing BigQuery table.
 
         As long as the data has the same schema. It appends the data in the
-        filepath to the existing table.
+        filepath to the existing table. The files are checked before the
+        upload: their columns must match the staging table, in the same order
+        for CSV files, or nothing is uploaded.
 
         Args:
             filepath: Where to find the file that you want to upload to create a
@@ -944,6 +1167,8 @@ class Table(Base):
                 specification. If not specified, the chunk_size of the blob
                 itself is used. If that is not specified, a default value of 40
                 MB is used.
+            csv_delimiter: The separator for fields in a CSV file. Defaults to
+                ','.
         """
         if not self.table_exists("staging"):
             raise BaseDosDadosException(
@@ -958,6 +1183,7 @@ class Table(Base):
             partitions=partitions,
             if_exists=if_exists,
             chunk_size=chunk_size,
+            csv_delimiter=csv_delimiter,
             **upload_args,
         )
         logger.success(
