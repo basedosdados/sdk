@@ -134,3 +134,23 @@ def test_external_config_csv():
 
     dt = Datatype(source_format="csv")
     assert isinstance(dt.external_config, ExternalConfig)
+
+
+def test_external_config_csv_allow_jagged_rows_default_false():
+    """
+    external_config deve respeitar csv_allow_jagged_rows=False (padrão),
+    desabilitando linhas quebradas no BigQuery.
+    """
+
+    dt = Datatype(source_format="csv", csv_allow_jagged_rows=False)
+    assert dt.external_config.options.allow_jagged_rows is False
+
+
+def test_external_config_csv_allow_jagged_rows_true():
+    """
+    external_config deve respeitar csv_allow_jagged_rows=True quando
+    explicitamente solicitado.
+    """
+
+    dt = Datatype(source_format="csv", csv_allow_jagged_rows=True)
+    assert dt.external_config.options.allow_jagged_rows is True
